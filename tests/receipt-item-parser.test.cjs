@@ -2,7 +2,7 @@
 
 const assert = require('node:assert/strict');
 const { test } = require('node:test');
-const { parse, parseOcr, formatItems } = require('../receipt-item-parser.js');
+const { parse, parseOcr, parsePreview, formatItems, formatOcrPreview } = require('../receipt-item-parser.js');
 const merchandise = result => result.items.filter(item => item.kind === 'item');
 const values = result => merchandise(result).map(({ name, quantity, amount }) => ({ name, quantity, amount }));
 
@@ -185,4 +185,47 @@ test('nested OCR blocks work; missing position data safely falls back to raw tex
     assert.deepEqual(values(parseOcr({ blocks: [{ paragraphs: [{ lines: [{ words }] }] }] })), [{ name: '牛肉麵', quantity: 1, amount: 150 }]);
     const input = '牛肉麵 150\n未配對的品名';
     assert.deepEqual(parseOcr({ text: input, words: [{ text: '牛肉麵' }] }), parse(input));
+});
+
+test('cropped and noisy receipt rows use the printed subtotal without importing identifiers', () => {
+    const noisy = [
+        'WHOLESALE', '參星會員 00001234567', '二一三夸    中衛精棉朋網孔    4 (條)',
+        'BIITD   214619 Ix 319 319 T |',
+        'RF — FF 09% # J1L om', '163983 1x 399',
+        '維力素王香麻辣麵', '162542 。 。 Ix 249 249 T',
+        '立得清酒精擦12S', '154316 1x', '*#+C0UPON', '立得清酒精擦折價', '8894 1x 86 86-T',
+        '台豬黑胡椒肉', '99066 x 385 385 T',
+        'KS藍莓乾', '968318 968318x 399 399 T',
+        '商品數小計 = 17'
+    ].join('\n');
+    const scan = parseOcr({ text: noisy });
+    assert.equal(scan.itemCount, 17);
+    assert.equal(formatOcrPreview(scan), [
+        '中衛精棉朋網孔 ×1 319', '×1 399', '維力素王香麻辣麵 ×1 249',
+        '立得清酒精擦12S ×1', '台豬黑胡椒肉 ×1 385', 'KS藍莓乾 × 399'
+    ].join('\n'));
+    assert.equal(scan.items.filter(item => item.kind === 'discount').length, 1);
+});
+
+test('incomplete items stay in the only preview and do not borrow fields from another row', () => {
+    const preview = '牛肉麵 ×2\n×1 399\n玉米茶 × 329\n紅茶 35\n紅茶 ×1 35';
+    const review = parsePreview(preview);
+    assert.deepEqual(review.unresolved, ['牛肉麵 ×2', '×1 399', '玉米茶 × 329']);
+    assert.equal(review.formatted, '牛肉麵 ×2\n×1 399\n玉米茶 × 329\n紅茶 ×1 35\n紅茶 ×1 35');
+    assert.deepEqual(review.items.map(({ name, quantity, amount }) => [name, quantity, amount]), [['紅茶', 1, 35], ['紅茶', 1, 35]]);
+    const corrected = parsePreview('牛肉麵 ×2 300\n鮮一杯烤地瓜拿鐵 ×1 399\n玉米茶 ×1 329');
+    assert.equal(corrected.unresolved.length, 0);
+    assert.equal(corrected.items.reduce((sum, item) => sum + item.amount, 0), 1028);
+});
+
+test('a badly misread label retains its quantity and amount for correction', () => {
+    const name = { ...word('FKMMAL 5L', 120, 49, 145), confidence: 2 };
+    const words = [
+        word('WHOLESALE', 90, 0, 120),
+        name, ...detailWords('154421', 329, 73),
+        word('進口氣泡蘋果汁', 120, 97, 160), ...detailWords('134756', 479, 121)
+    ];
+    const scan = parseOcr({ text: 'incorrect label', words });
+    assert.equal(formatOcrPreview(scan), '×1 329\n進口氣泡蘋果汁 ×1 479');
+    assert.deepEqual(scan.drafts[0].nameBox, name.bbox);
 });

@@ -139,7 +139,62 @@
         };
     };
 
-    const preprocessImage = file => new Promise((resolve, reject) => {
+    // Find a narrow strip of light paper that stays in the same place across
+    // the photo. When the edges are uncertain, use the whole photo.
+    const receiptBounds = image => {
+        const canvas = document.createElement('canvas');
+        const scale = Math.min(1, 200 / Math.max(image.naturalWidth, image.naturalHeight));
+        const width = canvas.width = Math.max(1, Math.round(image.naturalWidth * scale));
+        const height = canvas.height = Math.max(1, Math.round(image.naturalHeight * scale));
+        if (width < 45 || height < 70) return null;
+        const context = canvas.getContext('2d', { willReadFrequently: true });
+        context.drawImage(image, 0, 0, width, height);
+        const pixels = context.getImageData(0, 0, width, height).data;
+        const paperAt = (x, y) => {
+            const offset = (y * width + x) * 4;
+            const r = pixels[offset], g = pixels[offset + 1], b = pixels[offset + 2];
+            return (r + g + b) / 3 >= 150 && Math.max(r, g, b) - Math.min(r, g, b) <= 48;
+        };
+        const samples = [];
+        for (let band = 0; band < 10; band++) {
+            const y = Math.round(height * (0.17 + band * 0.075));
+            let best = null, start = 0, gap = 0;
+            for (let x = 0; x <= width; x++) {
+                const paper = x < width && [-2, -1, 0, 1, 2].filter(offset => paperAt(x, y + offset)).length >= 3;
+                gap = paper ? 0 : gap + 1;
+                if (gap <= 3 && x < width) continue;
+                const end = x - gap + 1;
+                if (end > start && (!best || end - start > best.right - best.left)) best = { left: start, right: end };
+                start = x + 1;
+            }
+            const span = best && best.right - best.left;
+            if (span >= width * 0.22 && span <= width * 0.86 && height >= span * 1.65) samples.push(best);
+        }
+        if (samples.length < 7) return null;
+        const median = values => values.sort((a, b) => a - b)[Math.floor(values.length / 2)];
+        const midLeft = median(samples.map(sample => sample.left)), midRight = median(samples.map(sample => sample.right));
+        const edges = samples.filter(sample => Math.abs(sample.left - midLeft) <= width * 0.06 && Math.abs(sample.right - midRight) <= width * 0.06);
+        if (edges.length < 7) return null;
+        const margin = Math.ceil((midRight - midLeft) * 0.08);
+        const left = Math.max(0, Math.min(...edges.map(edge => edge.left)) - margin);
+        const right = Math.min(width, Math.max(...edges.map(edge => edge.right)) + margin);
+        if (right - left > width * 0.92) return null;
+
+        const lightRow = y => {
+            let light = 0;
+            for (let x = midLeft; x < midRight; x++) light += Number(paperAt(x, y));
+            return light >= (midRight - midLeft) * 0.55;
+        };
+        let top = 0, bottom = height;
+        while (top < height * 0.15 && !lightRow(top)) top++;
+        while (bottom > height * 0.85 && !lightRow(bottom - 1)) bottom--;
+        top = top < height * 0.15 ? Math.max(0, top - Math.ceil(height * 0.035)) : 0;
+        bottom = bottom > height * 0.85 ? Math.min(height, bottom + Math.ceil(height * 0.035)) : height;
+        const x = image.naturalWidth / width, y = image.naturalHeight / height;
+        return { x: left * x, y: top * y, width: (right - left) * x, height: (bottom - top) * y };
+    };
+
+    const preprocessImage = (file, { isolateReceipt = false } = {}) => new Promise((resolve, reject) => {
         if (!file || !String(file.type || '').startsWith('image/')) {
             reject(new Error('請選擇 JPG、PNG 或 HEIC 相片。'));
             return;
@@ -148,15 +203,17 @@
         const image = new Image();
         image.onload = () => {
             try {
-                const maxDimension = 1900;
-                const scale = Math.min(1, maxDimension / Math.max(image.naturalWidth, image.naturalHeight));
-                const width = Math.max(1, Math.round(image.naturalWidth * scale));
-                const height = Math.max(1, Math.round(image.naturalHeight * scale));
+                const crop = isolateReceipt && receiptBounds(image);
+                const source = crop || { x: 0, y: 0, width: image.naturalWidth, height: image.naturalHeight };
+                const maxDimension = isolateReceipt ? 2400 : 1900;
+                const scale = Math.min(isolateReceipt ? 1.7 : 1, maxDimension / Math.max(source.width, source.height));
+                const width = Math.max(1, Math.round(source.width * scale));
+                const height = Math.max(1, Math.round(source.height * scale));
                 const canvas = document.createElement('canvas');
                 canvas.width = width;
                 canvas.height = height;
                 const context = canvas.getContext('2d', { willReadFrequently: true });
-                context.drawImage(image, 0, 0, width, height);
+                context.drawImage(image, source.x, source.y, source.width, source.height, 0, 0, width, height);
                 const imageData = context.getImageData(0, 0, width, height);
                 const pixels = imageData.data;
                 for (let index = 0; index < pixels.length; index += 4) {
@@ -186,11 +243,35 @@
         image.src = objectUrl;
     });
 
+    // Re-read a few product labels whose first scan was unreliable. The
+    // receipt's numbers and the original OCR output come from the full scan.
+    const recoverItemNames = async (worker, image, data, drafts, active) => {
+        const candidates = drafts.filter(draft => draft.nameBox).slice(0, 8);
+        if (!candidates.length) return;
+        await worker.setParameters({ tessedit_pageseg_mode: '7' });
+        for (const draft of candidates) {
+            if (!active()) return;
+            const { x0, y0, x1, y1 } = draft.nameBox;
+            const horizontalPad = Math.max(4, Math.ceil((y1 - y0) / 4));
+            const verticalPad = Math.max(4, Math.min(8, Math.round((y1 - y0) / 5)));
+            const left = Math.max(0, x0 - horizontalPad), top = Math.max(0, y0 - verticalPad);
+            const width = Math.min(image.width, x1 + horizontalPad * 4) - left;
+            const height = Math.min(image.height, y1 + verticalPad) - top;
+            if (width <= 0 || height <= 0) continue;
+            const { data: name } = await worker.recognize(image.dataUrl, {
+                rectangle: { left, top, width, height }, rotateRadians: data.rotateRadians || 0
+            }, { text: true, blocks: false, hocr: false, tsv: false });
+            const text = name.text.trim().replace(/\s+/g, ' ').replace(/([\u3400-\u9fff]) (?=[\u3400-\u9fff])/g, '$1');
+            if (name.confidence >= 50 && (text.match(/[\u3400-\u9fff]/g) || []).length >= 2) draft.name = text;
+        }
+    };
+
     root.SplitEasyReceiptOcr = {
         currencies: CURRENCIES.map(({ code, label }) => ({ code, label })),
         parseText,
         parseAmountToken,
-        preprocessImage
+        preprocessImage,
+        recoverItemNames
     };
 })(typeof window !== 'undefined' ? window : globalThis);
 

@@ -14,8 +14,8 @@
     <script src="https://cdn.jsdelivr.net/npm/jsqr@1.4.0/dist/jsQR.js"></script>
     <script src="./invoice-image-scanner.js?v=2.2.0"></script>
     <script src="./invoice-qr-parser.js?v=2.2.0"></script>
-    <script src="./receipt-ocr.js?v=2.2.0"></script>
-    <script src="./receipt-item-parser.js?v=2.7.1-prod-r1"></script>
+    <script src="./receipt-ocr.js?v=2.7.2-prod-r1"></script>
+    <script src="./receipt-item-parser.js?v=2.7.2-prod-r1"></script>
     <script src="./dining-trip-import.js?v=2.6.0"></script>
     <script src="./entry-recycle-bin.js?v=2.6.2"></script>
     <script src="./recovery-panel.js?v=2.6.2"></script>
@@ -100,8 +100,8 @@
         const auth = getAuth(app);
         const db = getFirestore(app);
         const FIREBASE_APP_ID = 'spliteasy-2026';
-        const APP_VERSION = '2.7.1';
-        const BUILD_ID = 'v2.7.1-prod-r1';
+        const APP_VERSION = '2.7.2';
+        const BUILD_ID = 'v2.7.2-prod-r1';
         // v2.2 正式版使用全新的資料空間與首頁索引，不載入任何舊版帳本。
         const DATA_SPACE = 'spliteasy-v2-2-prod';
         const USER_INDEX_SPACE = 'spliteasy-v2-2-prod';
@@ -1232,25 +1232,18 @@
         const ReceiptItemsModal = ({ onClose, onApply }) => {
             const cameraRef = useRef(null), galleryRef = useRef(null), workerRef = useRef(null);
             const liveRef = useRef(true), runRef = useRef(0), appliedRef = useRef(false);
-            const [text, setText] = useState(''), [raw, setRaw] = useState(''), [pendingText, setPendingText] = useState('');
+            const [text, setText] = useState(''), [raw, setRaw] = useState('');
             const [busy, setBusy] = useState(false), [progress, setProgress] = useState(''), [error, setError] = useState('');
-            const [language, setLanguage] = useState('chi_tra'), [adjustments, setAdjustments] = useState([]), [receiptTotal, setReceiptTotal] = useState(null);
+            const [language, setLanguage] = useState('chi_tra'), [receipt, setReceipt] = useState(null);
             useEffect(() => () => { liveRef.current = false; runRef.current += 1; workerRef.current?.terminate().catch(() => {}); }, []);
-            const parsed = window.SplitEasyReceiptItems?.parse(text) || { items: [], unresolved: [], ignored: [], total: null };
-            const pendingLineCount = pendingText.split(/\r?\n/).filter(line => line.trim()).length;
-            const unresolvedCount = parsed.unresolved.length + pendingLineCount;
-            const items = parsed.items.filter(item => item.kind === 'item' && item.amount > 0);
-            const detectedAdjustments = [...adjustments, ...parsed.items.filter(item => item.kind !== 'item')].filter((item, index, all) => all.findIndex(other => other.name === item.name && other.amount === item.amount) === index);
+            const parser = window.SplitEasyReceiptItems;
+            const parsed = parser?.parsePreview(text) || { items: [], unresolved: [], formatted: text };
+            const { items } = parsed;
             const subtotal = items.reduce((sum, item) => sum + item.amount, 0);
-            const billTotal = parsed.total ?? receiptTotal;
-            const organize = (input, newPhoto = false) => {
-                const result = typeof input === 'object' ? window.SplitEasyReceiptItems.parseOcr(input) : window.SplitEasyReceiptItems.parse(input);
-                const detected = result.items.filter(item => item.kind !== 'item');
-                setAdjustments(current => newPhoto || detected.length ? detected : current);
-                setReceiptTotal(current => newPhoto ? result.total : result.total ?? current);
-                setText(window.SplitEasyReceiptItems.formatItems(result.items));
-                setPendingText(result.unresolved.join('\n'));
-            };
+            const itemQuantity = items.reduce((sum, item) => sum + item.quantity, 0);
+            const incomplete = parsed.unresolved.length;
+            const printedQuantity = receipt?.itemCount;
+            const quantityMismatch = printedQuantity != null && Math.abs(printedQuantity - itemQuantity) > 0.000001;
             const handleFile = async event => {
                 const file = event.target.files?.[0];
                 event.target.value = '';
@@ -1260,7 +1253,7 @@
                 setBusy(true); setError(''); setProgress('準備照片與下載辨識元件');
                 let worker;
                 try {
-                    const image = await window.SplitEasyReceiptOcr.preprocessImage(file);
+                    const image = await window.SplitEasyReceiptOcr.preprocessImage(file, { isolateReceipt: true });
                     const Tesseract = await loadReceiptItemsRuntime();
                     if (!active()) return;
                     worker = await Tesseract.createWorker(language === 'eng' ? ['eng'] : ['chi_tra', 'eng'], 1, {
@@ -1275,12 +1268,21 @@
                     });
                     workerRef.current = worker;
                     if (!active()) return;
-                    await worker.setParameters({ preserve_interword_spaces: '1', tessedit_pageseg_mode: '4' });
-                    const result = await worker.recognize(image.dataUrl, {}, { text: true, blocks: true, tsv: true });
+                    await worker.setParameters({ preserve_interword_spaces: '1', tessedit_pageseg_mode: '6' });
+                    const result = await worker.recognize(image.dataUrl, { rotateAuto: true }, { text: true, blocks: true, hocr: false, tsv: false });
                     if (!active()) return;
+                    const scanned = parser.parseOcr(result.data);
+                    if (language !== 'eng' && scanned.drafts.some(draft => draft.nameBox)) {
+                        setProgress('重新辨識較模糊的品名');
+                        await window.SplitEasyReceiptOcr.recoverItemNames(worker, image, result.data, scanned.drafts, active).catch(() => {});
+                        if (!active()) return;
+                    }
+                    const preview = parser.formatOcrPreview(scanned);
                     setRaw(result.data.text);
-                    organize(result.data, true);
+                    setText(preview);
+                    setReceipt({ itemCount: scanned.itemCount, total: scanned.total });
                     if (!result.data.text.trim()) setError('沒有讀到文字，請換一張清楚、平整且沒有反光的照片。');
+                    else if (!preview) setError('沒有辨識成商品明細。你可以對照原始辨識文字，在預覽補上品項，或換張照片。');
                 } catch (problem) {
                     if (active()) setError(`辨識未完成：${problem.message || '請重試。'} 可重新選圖，或在預覽框直接輸入品項。`);
                 } finally {
@@ -1290,7 +1292,7 @@
                 }
             };
             const apply = () => {
-                if (appliedRef.current || busy || !items.length || unresolvedCount) return;
+                if (appliedRef.current || busy || !items.length || incomplete) return;
                 appliedRef.current = true;
                 if (onApply(items) === false) { appliedRef.current = false; return; }
                 onClose();
@@ -1302,7 +1304,7 @@
                         <button type="button" onClick={onClose} aria-label="關閉帳單預覽" className="w-9 h-9 rounded-full bg-slate-100 shrink-0">×</button>
                     </div>
                     <div className="p-5 space-y-4">
-                        <p className="text-xs text-slate-500 leading-relaxed">拍照後會依品項分行。先修正內容再匯入，誰該負擔留在原頁設定。照片只在這台裝置辨識；首次使用需連網下載元件與字庫。</p>
+                        <p className="text-xs text-slate-500 leading-relaxed">請拍清楚完整的商品明細，避開旁邊的物件與反光。可先裁掉抬頭、會員或付款資訊，保留每筆品名、數量、小計及帳單上的商品件數。</p>
                         <label className="block text-xs text-slate-500">辨識語言<select value={language} disabled={busy} onChange={event => setLanguage(event.target.value)} className="block w-full mt-1 p-3 bg-slate-50 border rounded-xl"><option value="chi_tra">繁體中文＋英文</option><option value="eng">英文</option></select></label>
                         <div className="grid grid-cols-2 gap-3">
                             <button type="button" disabled={busy} onClick={() => cameraRef.current?.click()} className="p-3 rounded-xl bg-teal-600 text-white font-bold disabled:opacity-40">拍照辨識</button>
@@ -1317,22 +1319,18 @@
                             <textarea id="receipt-items-text" rows="8" value={text} disabled={busy} onChange={event => applyInputValue(event, setText)} placeholder={'牛肉麵 ×2 300\n鮭魚丼飯 ×1 220'} className="w-full rounded-xl border border-slate-200 bg-slate-50 p-3 text-sm leading-relaxed" />
                             <div className="flex justify-between items-start gap-3 mt-2">
                                 <p className="text-[11px] text-slate-500">格式：品項名稱 ×數量 小計。數量與小計之間請留空白，例如「牛肉麵 ×2 300」，代表 2 碗合計 300 元。</p>
-                                <button type="button" disabled={busy || (!text.trim() && !pendingText.trim())} onClick={() => organize([text, pendingText].filter(Boolean).join('\n'))} className="shrink-0 text-xs text-teal-700 font-bold disabled:opacity-40">整理分行</button>
+                                <button type="button" disabled={busy || !text.trim()} onClick={() => setText(parsed.formatted)} className="shrink-0 text-xs text-teal-700 font-bold disabled:opacity-40">整理分行</button>
                             </div>
                         </div>
-                        {unresolvedCount > 0 && <p role="alert" className="rounded-xl bg-amber-50 p-3 text-xs text-amber-800">有 {unresolvedCount} 行待確認。文字已保留，請修正後按「整理分行」，或刪除確定不是商品的文字，再確認匯入。</p>}
-                        {pendingText.trim() && <div>
-                            <label htmlFor="receipt-items-pending" className="block text-sm font-bold mb-2">待確認文字（可直接修改）</label>
-                            <textarea id="receipt-items-pending" rows="4" value={pendingText} disabled={busy} onChange={event => applyInputValue(event, setPendingText)} className="w-full rounded-xl border border-amber-200 bg-amber-50 p-3 text-sm leading-relaxed" />
-                        </div>}
-                        {detectedAdjustments.length > 0 && <div className="rounded-xl bg-amber-50 p-3 text-xs text-amber-800 leading-relaxed"><b>以下不列入本次品項匯入，請回原頁另行處理：</b>{detectedAdjustments.map((item, index) => <p key={index}>{item.name}　{formatMoney(item.amount)}</p>)}</div>}
+                        {incomplete > 0 && <p role="alert" className="rounded-xl bg-amber-50 p-3 text-xs text-amber-800">有 {incomplete} 行缺少品名、數量或小計。請直接在上方補齊，或刪除你不想匯入的行。</p>}
+                        {quantityMismatch && <p role="status" className="rounded-xl bg-amber-50 p-3 text-xs text-amber-800">帳單標示 {printedQuantity} 件，目前有 {itemQuantity} 件可匯入。請核對品項，漏掉的可直接在上方補一行。</p>}
                         <div className="rounded-xl bg-teal-50 p-3 space-y-1 text-sm">
                             <div className="flex justify-between gap-3 font-bold text-teal-800"><span>將新增 {items.length} 筆品項</span><span>{formatMoney(subtotal)}</span></div>
                             <p className="text-[11px] text-teal-700">未含服務費與折扣；匯入後請核對原頁設定。</p>
-                            {billTotal != null && <p className="text-[11px] text-slate-500">辨識到帳單總額 {formatMoney(billTotal)}，供你核對。</p>}
+                            {receipt?.total != null && <p className="text-[11px] text-slate-500">辨識到帳單總額 {formatMoney(receipt.total)}，供你核對。</p>}
                         </div>
                         {raw && <details className="text-xs text-slate-500"><summary className="cursor-pointer">查看原始辨識文字</summary><pre className="mt-2 whitespace-pre-wrap break-words bg-slate-50 p-3 rounded-xl">{raw}</pre></details>}
-                        <button type="button" onClick={apply} disabled={busy || !items.length || unresolvedCount > 0} className="w-full p-4 rounded-xl bg-teal-600 text-white font-bold disabled:opacity-40">確認並匯入品項</button>
+                        <button type="button" onClick={apply} disabled={busy || !items.length || incomplete > 0} className="w-full p-4 rounded-xl bg-teal-600 text-white font-bold disabled:opacity-40">確認並匯入品項</button>
                     </div>
                 </div>
             </div>;
