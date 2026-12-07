@@ -15,7 +15,7 @@
     <script src="./invoice-image-scanner.js?v=2.2.0"></script>
     <script src="./invoice-qr-parser.js?v=2.2.0"></script>
     <script src="./receipt-ocr.js?v=2.2.0"></script>
-    <script src="./receipt-item-parser.js?v=2.4.0-prod-r1"></script>
+    <script src="./receipt-item-parser.js?v=2.7.1-prod-r1"></script>
     <script src="./dining-trip-import.js?v=2.6.0"></script>
     <script src="./entry-recycle-bin.js?v=2.6.2"></script>
     <script src="./recovery-panel.js?v=2.6.2"></script>
@@ -100,8 +100,8 @@
         const auth = getAuth(app);
         const db = getFirestore(app);
         const FIREBASE_APP_ID = 'spliteasy-2026';
-        const APP_VERSION = '2.7.0';
-        const BUILD_ID = 'v2.7.0-prod-r1';
+        const APP_VERSION = '2.7.1';
+        const BUILD_ID = 'v2.7.1-prod-r1';
         // v2.2 正式版使用全新的資料空間與首頁索引，不載入任何舊版帳本。
         const DATA_SPACE = 'spliteasy-v2-2-prod';
         const USER_INDEX_SPACE = 'spliteasy-v2-2-prod';
@@ -1232,26 +1232,24 @@
         const ReceiptItemsModal = ({ onClose, onApply }) => {
             const cameraRef = useRef(null), galleryRef = useRef(null), workerRef = useRef(null);
             const liveRef = useRef(true), runRef = useRef(0), appliedRef = useRef(false);
-            const [text, setText] = useState(''), [raw, setRaw] = useState('');
+            const [text, setText] = useState(''), [raw, setRaw] = useState(''), [pendingText, setPendingText] = useState('');
             const [busy, setBusy] = useState(false), [progress, setProgress] = useState(''), [error, setError] = useState('');
             const [language, setLanguage] = useState('chi_tra'), [adjustments, setAdjustments] = useState([]), [receiptTotal, setReceiptTotal] = useState(null);
             useEffect(() => () => { liveRef.current = false; runRef.current += 1; workerRef.current?.terminate().catch(() => {}); }, []);
             const parsed = window.SplitEasyReceiptItems?.parse(text) || { items: [], unresolved: [], ignored: [], total: null };
+            const pendingLineCount = pendingText.split(/\r?\n/).filter(line => line.trim()).length;
+            const unresolvedCount = parsed.unresolved.length + pendingLineCount;
             const items = parsed.items.filter(item => item.kind === 'item' && item.amount > 0);
             const detectedAdjustments = [...adjustments, ...parsed.items.filter(item => item.kind !== 'item')].filter((item, index, all) => all.findIndex(other => other.name === item.name && other.amount === item.amount) === index);
             const subtotal = items.reduce((sum, item) => sum + item.amount, 0);
             const billTotal = parsed.total ?? receiptTotal;
             const organize = (input, newPhoto = false) => {
-                const result = window.SplitEasyReceiptItems.parse(input);
+                const result = typeof input === 'object' ? window.SplitEasyReceiptItems.parseOcr(input) : window.SplitEasyReceiptItems.parse(input);
                 const detected = result.items.filter(item => item.kind !== 'item');
                 setAdjustments(current => newPhoto || detected.length ? detected : current);
                 setReceiptTotal(current => newPhoto ? result.total : result.total ?? current);
-                const rows = String(input).split(/\r?\n/).flatMap(line => {
-                    const item = result.items.find(candidate => candidate.rawLine === line);
-                    if (item) return item.kind === 'item' && item.amount > 0 ? [receiptItemName(item) + '  ' + item.amount] : [];
-                    return result.unresolved.includes(line) ? [line] : [];
-                });
-                setText(rows.join('\n'));
+                setText(window.SplitEasyReceiptItems.formatItems(result.items));
+                setPendingText(result.unresolved.join('\n'));
             };
             const handleFile = async event => {
                 const file = event.target.files?.[0];
@@ -1277,11 +1275,11 @@
                     });
                     workerRef.current = worker;
                     if (!active()) return;
-                    await worker.setParameters({ preserve_interword_spaces: '1' });
-                    const result = await worker.recognize(image.dataUrl);
+                    await worker.setParameters({ preserve_interword_spaces: '1', tessedit_pageseg_mode: '4' });
+                    const result = await worker.recognize(image.dataUrl, {}, { text: true, blocks: true, tsv: true });
                     if (!active()) return;
                     setRaw(result.data.text);
-                    organize(result.data.text, true);
+                    organize(result.data, true);
                     if (!result.data.text.trim()) setError('沒有讀到文字，請換一張清楚、平整且沒有反光的照片。');
                 } catch (problem) {
                     if (active()) setError(`辨識未完成：${problem.message || '請重試。'} 可重新選圖，或在預覽框直接輸入品項。`);
@@ -1292,7 +1290,7 @@
                 }
             };
             const apply = () => {
-                if (appliedRef.current || busy || !items.length || parsed.unresolved.length) return;
+                if (appliedRef.current || busy || !items.length || unresolvedCount) return;
                 appliedRef.current = true;
                 if (onApply(items) === false) { appliedRef.current = false; return; }
                 onClose();
@@ -1316,13 +1314,17 @@
                         {error && <p role="alert" className="rounded-xl bg-red-50 p-3 text-xs text-red-700 whitespace-pre-wrap">{error}</p>}
                         <div>
                             <label htmlFor="receipt-items-text" className="block text-sm font-bold mb-2">品項預覽（可直接修改）</label>
-                            <textarea id="receipt-items-text" rows="8" value={text} disabled={busy} onChange={event => applyInputValue(event, setText)} placeholder={'牛肉麵 ×2 300\n鮭魚丼飯 220'} className="w-full rounded-xl border border-slate-200 bg-slate-50 p-3 text-sm leading-relaxed" />
+                            <textarea id="receipt-items-text" rows="8" value={text} disabled={busy} onChange={event => applyInputValue(event, setText)} placeholder={'牛肉麵 ×2 300\n鮭魚丼飯 ×1 220'} className="w-full rounded-xl border border-slate-200 bg-slate-50 p-3 text-sm leading-relaxed" />
                             <div className="flex justify-between items-start gap-3 mt-2">
                                 <p className="text-[11px] text-slate-500">格式：品項名稱 ×數量 小計。數量與小計之間請留空白，例如「牛肉麵 ×2 300」，代表 2 碗合計 300 元。</p>
-                                <button type="button" disabled={busy || !text.trim()} onClick={() => organize(text)} className="shrink-0 text-xs text-teal-700 font-bold disabled:opacity-40">整理分行</button>
+                                <button type="button" disabled={busy || (!text.trim() && !pendingText.trim())} onClick={() => organize([text, pendingText].filter(Boolean).join('\n'))} className="shrink-0 text-xs text-teal-700 font-bold disabled:opacity-40">整理分行</button>
                             </div>
                         </div>
-                        {parsed.unresolved.length > 0 && <p role="alert" className="rounded-xl bg-amber-50 p-3 text-xs text-amber-800">有 {parsed.unresolved.length} 行尚無法辨識。請在預覽框修正或刪除非品項文字，再確認匯入。</p>}
+                        {unresolvedCount > 0 && <p role="alert" className="rounded-xl bg-amber-50 p-3 text-xs text-amber-800">有 {unresolvedCount} 行待確認。文字已保留，請修正後按「整理分行」，或刪除確定不是商品的文字，再確認匯入。</p>}
+                        {pendingText.trim() && <div>
+                            <label htmlFor="receipt-items-pending" className="block text-sm font-bold mb-2">待確認文字（可直接修改）</label>
+                            <textarea id="receipt-items-pending" rows="4" value={pendingText} disabled={busy} onChange={event => applyInputValue(event, setPendingText)} className="w-full rounded-xl border border-amber-200 bg-amber-50 p-3 text-sm leading-relaxed" />
+                        </div>}
                         {detectedAdjustments.length > 0 && <div className="rounded-xl bg-amber-50 p-3 text-xs text-amber-800 leading-relaxed"><b>以下不列入本次品項匯入，請回原頁另行處理：</b>{detectedAdjustments.map((item, index) => <p key={index}>{item.name}　{formatMoney(item.amount)}</p>)}</div>}
                         <div className="rounded-xl bg-teal-50 p-3 space-y-1 text-sm">
                             <div className="flex justify-between gap-3 font-bold text-teal-800"><span>將新增 {items.length} 筆品項</span><span>{formatMoney(subtotal)}</span></div>
@@ -1330,7 +1332,7 @@
                             {billTotal != null && <p className="text-[11px] text-slate-500">辨識到帳單總額 {formatMoney(billTotal)}，供你核對。</p>}
                         </div>
                         {raw && <details className="text-xs text-slate-500"><summary className="cursor-pointer">查看原始辨識文字</summary><pre className="mt-2 whitespace-pre-wrap break-words bg-slate-50 p-3 rounded-xl">{raw}</pre></details>}
-                        <button type="button" onClick={apply} disabled={busy || !items.length || parsed.unresolved.length > 0} className="w-full p-4 rounded-xl bg-teal-600 text-white font-bold disabled:opacity-40">確認並匯入品項</button>
+                        <button type="button" onClick={apply} disabled={busy || !items.length || unresolvedCount > 0} className="w-full p-4 rounded-xl bg-teal-600 text-white font-bold disabled:opacity-40">確認並匯入品項</button>
                     </div>
                 </div>
             </div>;
