@@ -229,3 +229,55 @@ test('a badly misread label retains its quantity and amount for correction', () 
     assert.equal(formatOcrPreview(scan), '×1 329\n進口氣泡蘋果汁 ×1 479');
     assert.deepEqual(scan.drafts[0].nameBox, name.bbox);
 });
+
+test('a receipt with repeated leading quantities and currency amounts works without column headings', () => {
+    const result = parseOcr({ text: '1 牛腩(麵) $45.0\n2 檸茶(凍)(少冰) $32.0\n3 水餃(河) $96.0' });
+    assert.deepEqual(values(result), [
+        { name: '牛腩(麵)', quantity: 1, amount: 45 },
+        { name: '檸茶(凍)(少冰)', quantity: 2, amount: 32 },
+        { name: '水餃(河)', quantity: 3, amount: 96 }
+    ]);
+    assert.deepEqual(values(parse('4 季春茶 $40.0')), [{ name: '4 季春茶', quantity: 1, amount: 40 }]);
+});
+
+test('three-column tables work with merged headings or repeated widely separated quantity cells', () => {
+    const rows = '古香荷葉飯/2入   1   106\n4人 台菜   1   2000\n普洱   4   120';
+    for (const heading of ['項目數量 金額\n', '項目\n數量\n金額\n', '']) {
+        const result = parseOcr({ text: heading + rows + '\n小 計: 2226\n服務費（10%）：223\n合 計: 2449' });
+        assert.deepEqual(values(result), [
+            { name: '古香荷葉飯/2入', quantity: 1, amount: 106 },
+            { name: '4人 台菜', quantity: 1, amount: 2000 },
+            { name: '普洱', quantity: 4, amount: 120 }
+        ]);
+        assert.equal(result.printedSubtotal, 2226);
+        assert.equal(result.total, 2449);
+    }
+    const partial = parse('項目數量金額\n普洱   過   120');
+    assert.equal(formatOcrPreview(partial), '普洱 × 120');
+    assert.equal(parsePreview(formatOcrPreview(partial)).items.length, 0);
+});
+
+test('a translation is not used as the item name when prices wrap below a bilingual item', () => {
+    const result = parse('品項名稱 數量 單價 金額\n泰式鮮蝦炒河粉\nPhad Thai Prawns\n2 390 780\n小 計: 780');
+    assert.equal(formatOcrPreview(result), '泰式鮮蝦炒河粉 ×2 780');
+});
+
+test('OCR-only letters do not become prices and a repeated price does not become a quantity', () => {
+    const noPrices = parseOcr({ text: 'THER(R) (Dak) MSA\n| 機泪 WUA\n{R(R) MA' });
+    assert.equal(formatOcrPreview(noPrices), '');
+    const missingQuantity = parse('品項名稱 數量 單價 金額\n泰式奶茶（熱） 120 120');
+    assert.equal(formatOcrPreview(missingQuantity), '泰式奶茶（熱） × 120');
+});
+
+test('Chinese name rereading uses just the label area on a same-line restaurant item', () => {
+    const words = [
+        word('品項名稱', 40, 0, 78), word('數量', 205, 0), word('單價', 265, 0), word('金額', 325, 0),
+        { ...word('RF 1tl', 40, 26, 100), confidence: 5 },
+        word('2', 205, 26, 12), word('390', 265, 26, 36), word('780', 325, 26, 36)
+    ];
+    const data = { words, text: '品項名稱 數量 單價 金額\nRF 1tl 2 390 780' };
+    assert.equal(formatOcrPreview(parseOcr(data)), 'RF 1tl ×2 780');
+    const result = parseOcr(data, { rereadChinese: true });
+    assert.equal(formatOcrPreview(result), '×2 780');
+    assert.deepEqual(result.drafts[0].nameBox, { x0: 40, x1: 140, y0: 26, y1: 42, clipLeft: undefined, clipRight: 205 });
+});

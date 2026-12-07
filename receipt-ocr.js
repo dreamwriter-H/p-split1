@@ -194,7 +194,7 @@
         return { x: left * x, y: top * y, width: (right - left) * x, height: (bottom - top) * y };
     };
 
-    const preprocessImage = (file, { isolateReceipt = false } = {}) => new Promise((resolve, reject) => {
+    const preprocessImage = (file, { isolateReceipt = false, enlargeSmall = false } = {}) => new Promise((resolve, reject) => {
         if (!file || !String(file.type || '').startsWith('image/')) {
             reject(new Error('請選擇 JPG、PNG 或 HEIC 相片。'));
             return;
@@ -206,7 +206,9 @@
                 const crop = isolateReceipt && receiptBounds(image);
                 const source = crop || { x: 0, y: 0, width: image.naturalWidth, height: image.naturalHeight };
                 const maxDimension = isolateReceipt ? 2400 : 1900;
-                const scale = Math.min(isolateReceipt ? 1.7 : 1, maxDimension / Math.max(source.width, source.height));
+                const longEdge = Math.max(source.width, source.height);
+                const maxScale = isolateReceipt ? (enlargeSmall && longEdge < 850 ? 3 : 1.7) : 1;
+                const scale = Math.min(maxScale, maxDimension / longEdge);
                 const width = Math.max(1, Math.round(source.width * scale));
                 const height = Math.max(1, Math.round(source.height * scale));
                 const canvas = document.createElement('canvas');
@@ -243,35 +245,130 @@
         image.src = objectUrl;
     });
 
-    // Re-read a few product labels whose first scan was unreliable. The
-    // receipt's numbers and the original OCR output come from the full scan.
-    const recoverItemNames = async (worker, image, data, drafts, active) => {
-        const candidates = drafts.filter(draft => draft.nameBox).slice(0, 8);
+    function cropNameImage(photo, rectangle, radians) {
+        const canvas = document.createElement('canvas');
+        const scale = Math.min(2, 58 / rectangle.height);
+        const margin = 16;
+        canvas.width = Math.ceil(rectangle.width * scale) + 2 * margin;
+        canvas.height = Math.ceil(rectangle.height * scale) + 2 * margin;
+        const context = canvas.getContext('2d');
+        context.fillStyle = '#fff';
+        context.fillRect(0, 0, canvas.width, canvas.height);
+        context.beginPath();
+        context.rect(margin, margin, rectangle.width * scale, rectangle.height * scale);
+        context.clip();
+        context.translate(margin, margin);
+        context.scale(scale, scale);
+        context.translate(photo.width / 2 - rectangle.left, photo.height / 2 - rectangle.top);
+        context.rotate(radians);
+        context.drawImage(photo, -photo.width / 2, -photo.height / 2);
+        return canvas.toDataURL();
+    }
+
+    const nameOutput = { text: true, blocks: false, hocr: false, tsv: false };
+    function readableChineseLabel(data) {
+        const text = data.text.trim().replace(/\s+/g, ' ').replace(/([\u3400-\u9fff]) (?=[\u3400-\u9fff])/g, '$1');
+        return data.confidence >= 50 && (text.match(/[\u3400-\u9fff]/g) || []).length >= 2 ? text : '';
+    }
+
+    // Keep the numbers from the full scan and read uncertain labels on their own.
+    const recoverItemNames = async (worker, image, data, items, active) => {
+        const candidates = items.filter(item => item.nameBox).slice(0, 8);
         if (!candidates.length) return;
         await worker.setParameters({ tessedit_pageseg_mode: '7' });
-        for (const draft of candidates) {
+        const radians = data.rotateRadians || 0;
+        let photo;
+        for (const item of candidates) {
             if (!active()) return;
-            const { x0, y0, x1, y1 } = draft.nameBox;
+            const { x0, y0, x1, y1, clipLeft, clipRight } = item.nameBox;
             const horizontalPad = Math.max(4, Math.ceil((y1 - y0) / 4));
             const verticalPad = Math.max(4, Math.min(8, Math.round((y1 - y0) / 5)));
-            const left = Math.max(0, x0 - horizontalPad), top = Math.max(0, y0 - verticalPad);
-            const width = Math.min(image.width, x1 + horizontalPad * 4) - left;
+            const left = Math.max(0, clipLeft || 0, x0 - horizontalPad), top = Math.max(0, y0 - verticalPad);
+            const width = Math.min(image.width, clipRight ?? image.width, x1 + horizontalPad * 4) - left;
             const height = Math.min(image.height, y1 + verticalPad) - top;
             if (width <= 0 || height <= 0) continue;
-            const { data: name } = await worker.recognize(image.dataUrl, {
-                rectangle: { left, top, width, height }, rotateRadians: data.rotateRadians || 0
-            }, { text: true, blocks: false, hocr: false, tsv: false });
-            const text = name.text.trim().replace(/\s+/g, ' ').replace(/([\u3400-\u9fff]) (?=[\u3400-\u9fff])/g, '$1');
-            if (name.confidence >= 50 && (text.match(/[\u3400-\u9fff]/g) || []).length >= 2) draft.name = text;
+            const { data: direct } = await worker.recognize(image.dataUrl, {
+                rectangle: { left, top, width, height }, rotateRadians: radians
+            }, nameOutput);
+            let label = readableChineseLabel(direct);
+            if (!label && active()) {
+                // Some mixed-language lines need a tight crop so the English
+                // translation below does not enter the rescan.
+                if (!photo) {
+                    photo = new Image();
+                    photo.src = image.dataUrl;
+                    await photo.decode();
+                }
+                const trim = Math.round((y1 - y0) * 0.11);
+                const tightTop = Math.max(0, y0 - Math.floor(verticalPad / 2));
+                const tightHeight = Math.min(image.height, y1 - trim) - tightTop;
+                if (tightHeight > 0 && active()) {
+                    const crop = cropNameImage(photo, { left, top: tightTop, width, height: tightHeight }, radians);
+                    label = readableChineseLabel((await worker.recognize(crop, {}, nameOutput)).data);
+                }
+            }
+            if (label) item.name = label;
         }
     };
+
+    function itemScanSummary(result) {
+        const items = result.items.filter(item => item.kind === 'item' && item.amount > 0);
+        const rows = [...items, ...result.drafts];
+        return {
+            lines: rows.length,
+            withNumbers: rows.filter(row => row.quantity > 0 && row.amount > 0).length,
+            subtotal: rows.reduce((sum, row) => sum + (row.amount || 0), 0)
+        };
+    }
+
+    const agreesWithPrintedSubtotal = (summary, printed) => printed > 0 && Math.abs(printed - summary.subtotal) < 0.01;
+
+    async function scanReceiptItems(worker, file, image, parse, { rereadChinese, active, reportProgress }) {
+        const recognize = async (prepared, mode) => {
+            await worker.setParameters({ preserve_interword_spaces: '1', tessedit_pageseg_mode: mode });
+            const { data } = await worker.recognize(prepared.dataUrl, { rotateAuto: true }, { text: true, blocks: true, hocr: false, tsv: false });
+            return { prepared, data, result: parse(data, { rereadChinese }) };
+        };
+        let chosen = await recognize(image, '6');
+        const first = itemScanSummary(chosen.result);
+        const printed = chosen.result.printedSubtotal;
+        if (active() && (!first.withNumbers || first.withNumbers < first.lines || (printed > 0 && !agreesWithPrintedSubtotal(first, printed)))) {
+            reportProgress('重新辨識帳單欄位');
+            try {
+                const prepared = await preprocessImage(file, { isolateReceipt: true, enlargeSmall: true });
+                if (!active()) return chosen;
+                const alternate = await recognize(prepared, '4');
+                const second = itemScanSummary(alternate.result);
+                const reference = printed ?? alternate.result.printedSubtotal;
+                const firstMatches = agreesWithPrintedSubtotal(first, reference);
+                const secondMatches = agreesWithPrintedSubtotal(second, reference);
+                const moreComplete = second.withNumbers > first.withNumbers && second.lines >= first.lines;
+                if (secondMatches !== firstMatches ? secondMatches : moreComplete) chosen = alternate;
+                if (active() && rereadChinese && !first.withNumbers && !second.withNumbers) {
+                    // If mixed-language recognition could not produce a single
+                    // amount, try the already loaded Traditional Chinese model.
+                    await worker.reinitialize(['chi_tra'], 1);
+                    if (!active()) return chosen;
+                    const chinese = await recognize(prepared, '4');
+                    if (itemScanSummary(chinese.result).withNumbers) chosen = chinese;
+                }
+            } catch (_) { /* The complete first OCR response is still available. */ }
+        }
+        const rows = [...chosen.result.drafts, ...chosen.result.items];
+        if (active() && rereadChinese && rows.some(row => row.nameBox)) {
+            reportProgress('重新辨識較模糊的品名');
+            await recoverItemNames(worker, chosen.prepared, chosen.data, rows, active).catch(() => {});
+        }
+        return chosen;
+    }
 
     root.SplitEasyReceiptOcr = {
         currencies: CURRENCIES.map(({ code, label }) => ({ code, label })),
         parseText,
         parseAmountToken,
         preprocessImage,
-        recoverItemNames
+        recoverItemNames,
+        scanReceiptItems
     };
 })(typeof window !== 'undefined' ? window : globalThis);
 

@@ -14,8 +14,8 @@
     <script src="https://cdn.jsdelivr.net/npm/jsqr@1.4.0/dist/jsQR.js"></script>
     <script src="./invoice-image-scanner.js?v=2.2.0"></script>
     <script src="./invoice-qr-parser.js?v=2.2.0"></script>
-    <script src="./receipt-ocr.js?v=2.7.2-prod-r1"></script>
-    <script src="./receipt-item-parser.js?v=2.7.2-prod-r1"></script>
+    <script src="./receipt-ocr.js?v=2.7.3-prod-r1"></script>
+    <script src="./receipt-item-parser.js?v=2.7.3-prod-r1"></script>
     <script src="./dining-trip-import.js?v=2.6.0"></script>
     <script src="./entry-recycle-bin.js?v=2.6.2"></script>
     <script src="./recovery-panel.js?v=2.6.2"></script>
@@ -100,8 +100,8 @@
         const auth = getAuth(app);
         const db = getFirestore(app);
         const FIREBASE_APP_ID = 'spliteasy-2026';
-        const APP_VERSION = '2.7.2';
-        const BUILD_ID = 'v2.7.2-prod-r1';
+        const APP_VERSION = '2.7.3';
+        const BUILD_ID = 'v2.7.3-prod-r1';
         // v2.2 正式版使用全新的資料空間與首頁索引，不載入任何舊版帳本。
         const DATA_SPACE = 'spliteasy-v2-2-prod';
         const USER_INDEX_SPACE = 'spliteasy-v2-2-prod';
@@ -1268,20 +1268,15 @@
                     });
                     workerRef.current = worker;
                     if (!active()) return;
-                    await worker.setParameters({ preserve_interword_spaces: '1', tessedit_pageseg_mode: '6' });
-                    const result = await worker.recognize(image.dataUrl, { rotateAuto: true }, { text: true, blocks: true, hocr: false, tsv: false });
+                    const { data, result: scanned } = await window.SplitEasyReceiptOcr.scanReceiptItems(worker, file, image, parser.parseOcr, {
+                        rereadChinese: language !== 'eng', active, reportProgress: setProgress
+                    });
                     if (!active()) return;
-                    const scanned = parser.parseOcr(result.data);
-                    if (language !== 'eng' && scanned.drafts.some(draft => draft.nameBox)) {
-                        setProgress('重新辨識較模糊的品名');
-                        await window.SplitEasyReceiptOcr.recoverItemNames(worker, image, result.data, scanned.drafts, active).catch(() => {});
-                        if (!active()) return;
-                    }
                     const preview = parser.formatOcrPreview(scanned);
-                    setRaw(result.data.text);
+                    setRaw(data.text);
                     setText(preview);
                     setReceipt({ itemCount: scanned.itemCount, total: scanned.total });
-                    if (!result.data.text.trim()) setError('沒有讀到文字，請換一張清楚、平整且沒有反光的照片。');
+                    if (!data.text.trim()) setError('沒有讀到文字，請換一張清楚、平整且沒有反光的照片。');
                     else if (!preview) setError('沒有辨識成商品明細。你可以對照原始辨識文字，在預覽補上品項，或換張照片。');
                 } catch (problem) {
                     if (active()) setError(`辨識未完成：${problem.message || '請重試。'} 可重新選圖，或在預覽框直接輸入品項。`);

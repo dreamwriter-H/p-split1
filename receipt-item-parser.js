@@ -13,8 +13,12 @@
     const total = /^(?:總計|合計|總額|總金額|帳單總額|消費總額|應付(?:金額|總額)?|應收(?:金額)?|實付(?:金額)?|實收(?:金額)?|合計金額|結帳金額|grand\s+total|amount\s+due|total)\s*(?:\([TA]\))?\s*[:：]?\s*$/i;
     const ignore = /^(?:小計|商品數小計|現金|找零|找回|信用卡|聯名卡|刷卡|支付方式|付款方式|稅額|營業稅|subtotal|cash|change|visa|mastercard)(?:\s|[:：=]|$)/i;
     const meta = /^(?:日期|時間|電話|TEL|統編|統一編號|發票號碼|交易序號|訂單編號|桌號|收銀員|店員|地址|收據|電子發票|購買明細|消費明細|金星會員|會員(?:卡號|編號)?|店號)(?:\s|[:：#]|$)/i;
-    const header = /^(?:品名|品項|商品名稱|商品編號|貨號|項目|單價|數量|金額|QTY|QUANTITY|ITEM|DESCRIPTION|SKU)(?:\s|$)/i;
-    const compactHeader = /^(?:品名|品項|商品名稱)(?:數量|單價|小計|金額)+$/;
+    const header = /^(?:品項名稱|品名|品項|商品名稱|商品編號|貨號|項目|單價|數量|金額|QTY|QUANTITY|ITEM|DESCRIPTION|SKU)(?:\s|$)/i;
+    const compactHeader = /^(?:品項名稱|品名|品項|商品名稱|項目|數量)(?:品項名稱|品名|品項|商品名稱|項目|數量|單價|小計|金額)+$/;
+    const unitPriceColumn = /單價|\b(?:UNIT\s+)?PRICE\b/i;
+    const plainLeadingQuantity = /^(\d{1,3}(?:\.\d+)?)\s+(.+)$/;
+    const spacedQuantityAndAmount = new RegExp('^(.+?)\\s{2,}(\\d{1,3}(?:\\.\\d+)?)\\s{2,}(' + price + ')$', 'i');
+    const service = /^(?:服務費|service\s*charge)(?:\s*(?:\d+(?:\.\d+)?\s*[%％]?|[(（]\s*\d+(?:\.\d+)?\s*[%％]?\s*[)）]))?\s*$/i;
     const adjustment = /(?:折扣|折讓|折價(?:券)?|折抵|回饋金|優惠金額|discount|coupon)\s*(?:[#＃]\s*\d+)?$|^(?:優惠|折扣|折讓|折價券?|折抵|discount|coupon)\s*(?:\d+(?:\.\d+)?%)?$/i;
     const coupon = /^(?:[*#+＋•.=_—‘’“”"-]\s*)*(?:IRC\s+)?C[O0]UP[O0]N\b/i;
     const printedCount = /^(?:商品\s*數\s*小計|商品\s*件\s*數|ITEMS?\s+PURCHASED)\s*[:：=]?\s*(\d{1,3})$/i;
@@ -36,6 +40,8 @@
         .replace(/，/g, ',').replace(/．/g, '.').replace(/\u3000/g, ' ').trim();
     const amountOf = value => Number(value.replace(/(?:NT\$|NTD|TWD|\$|元|圓|,|\s)/gi, ''));
     const countOf = value => Number(value.replace(/[xX×*＊\s]/g, '').replace(/^[Il|]$/i, '1'));
+    const joinHan = value => value.replace(/([\u3400-\u9fff])\s+(?=[\u3400-\u9fff])/g, '$1');
+    const footerLabel = value => joinHan(value).replace(/^[|)）—\s]+/, '');
 
     function quantity(value) {
         const match = value.match(new RegExp('^(.*?)\\s*(' + multiplier + ')$', 'i'));
@@ -60,7 +66,23 @@
     const validQuantity = value => Number.isFinite(value) && value > 0;
     const agreesWithSubtotal = (quantity, unit, subtotal) => Math.abs(quantity * unit - Math.abs(subtotal)) < 0.011;
     const itemKind = (name, amount) => amount < 0 || adjustment.test(name) ? 'discount'
-        : /^(?:服務費|service\s*charge)\s*(?:\d+(?:\.\d+)?%?)?$/i.test(name) ? 'service' : 'item';
+        : service.test(joinHan(name)) ? 'service' : 'item';
+
+    function inferQuantityColumns(records) {
+        let left = 0, right = 0;
+        for (const { text } of records) {
+            const ending = text.match(money);
+            if (!ending || amountOf(ending[1]) <= 0) continue;
+            const start = text.slice(0, ending.index).trim().match(plainLeadingQuantity);
+            // An explicit currency amount plus several rows with the same
+            // leading quantity is stronger evidence than a single bare digit.
+            if (start && Number(start[1]) < 100 && hasName(start[2]) && /\$|元|圓/.test(ending[1])) left++;
+            const table = text.match(spacedQuantityAndAmount);
+            if (table && Number(table[2]) < 100 && hasName(table[1]) && itemKind(table[1], 1) === 'item') right++;
+        }
+        if (left >= 2 && left > right) return 'left';
+        return right >= 2 ? 'right' : null;
+    }
 
     function warehouseDetail(line) {
         const suffix = taxSuffix(line);
@@ -125,7 +147,7 @@
             const amount = amountOf(three[3]);
             const unit = context.quantityBeforeUnitPrice === false ? Number(three[1]) : amountOf(three[2]);
             if (quantityValue < 1000 && (context.hasQuantityColumn || agreesWithSubtotal(quantityValue, Math.abs(unit), amount))) {
-                return { quantity: quantityValue, amount, discount: suffix.discount };
+                return { quantity: quantityValue, amount, discount: suffix.discount, hasUnitPrice: true };
             }
         }
         const two = context.hasQuantityColumn && text.match(new RegExp('^(\\d+(?:\\.\\d+)?)\\s+(' + price + ')$', 'i'));
@@ -141,6 +163,14 @@
         if (!prefix || /[.,]$/.test(prefix) || standaloneId.test(match[1])) return null;
         // Digits within a product name (B12, 1.5L, 12S) are not price columns.
         if (match.index > 0 && !/\s|[:：$]/.test(suffix.text[match.index - 1]) && !/(?:NT\$|NTD|TWD|\$|元|圓)/i.test(match[1])) return null;
+        const first = context.quantityFirst && prefix.match(plainLeadingQuantity);
+        if (first && hasName(first[2])) {
+            quantityValue = Number(first[1]);
+            prefix = first[2];
+            const unitPrice = context.hasUnitPriceColumn && prefix.match(new RegExp('^(.+?)\\s+(' + price + ')$', 'i'));
+            if (unitPrice && agreesWithSubtotal(quantityValue, Math.abs(amountOf(unitPrice[2])), amount)) prefix = unitPrice[1];
+            return { name: clean(prefix), quantity: quantityValue, amount: suffix.discount ? -Math.abs(amount) : amount };
+        }
         if (/(?:單價|@)\s*$/.test(prefix)) {
             const explicit = quantity(prefix.replace(/(?:單價|@)\s*$/, '').trim());
             if (!explicit) return null;
@@ -159,8 +189,20 @@
                 if (quantityValue >= 1000 || (!context.hasQuantityColumn && !agreesWithSubtotal(quantityValue, Math.abs(unit), amount))) return null;
             } else {
                 const bareQuantity = context.hasQuantityColumn && prefix.match(/^(.+?)\s+(\d+(?:\.\d+)?)$/);
-                if (bareQuantity) { prefix = clean(bareQuantity[1]); quantityValue = Number(bareQuantity[2]); }
+                if (bareQuantity) {
+                    prefix = clean(bareQuantity[1]); quantityValue = Number(bareQuantity[2]);
+                    // With an explicit unit-price column, these may be two
+                    // copies of the price after OCR missed the quantity.
+                    if (context.hasUnitPriceColumn && quantityValue > 1 && agreesWithSubtotal(1, quantityValue, amount)) quantityValue = null;
+                }
                 else if (/(?:\s|^)\d+(?:\.\d+)?$/.test(prefix)) return null;
+                else if (context.hasQuantityColumn && !context.quantityFirst && /\s{2,}$/.test(suffix.text.slice(0, match.index))) {
+                    const cell = prefix.match(/^(.+?)\s{2,}(\S)$/);
+                    if (cell && hasName(cell[1])) {
+                        prefix = cell[1];
+                        quantityValue = /^[Il|]$/.test(cell[2]) ? 1 : null;
+                    }
+                }
             }
         }
         const leading = prefix.match(new RegExp('^(' + multiplier + ')\\s+(.+)$', 'i'));
@@ -170,20 +212,27 @@
             if (first) { quantityValue = Number(first[1]); prefix = first[2]; }
         }
         if (context.hasSkuColumn) prefix = prefix.replace(/^\d{4,8}\s+/, '');
-        if (!hasName(prefix) || !validQuantity(quantityValue) || !Number.isFinite(amount)) return null;
+        if (!hasName(prefix) || (quantityValue !== null && !validQuantity(quantityValue)) || !Number.isFinite(amount)) return null;
         return { name: clean(prefix), quantity: quantityValue, amount: suffix.discount ? -Math.abs(amount) : amount };
     }
 
     function parseRecords(records) {
-        const out = { items: [], drafts: [], unresolved: [], ignored: [], total: null, itemCount: null };
+        const out = { items: [], drafts: [], unresolved: [], ignored: [], total: null, itemCount: null, printedSubtotal: null };
         const warehouse = isWarehouse(records);
-        const context = { hasQuantityColumn: false, quantityFirst: false, hasSkuColumn: false, quantityBeforeUnitPrice: true };
+        const inferred = warehouse ? null : inferQuantityColumns(records);
+        const context = {
+            hasQuantityColumn: inferred !== null, quantityFirst: inferred === 'left',
+            hasSkuColumn: false, hasUnitPriceColumn: false, quantityBeforeUnitPrice: true
+        };
         let pending = [], couponLabel = '', waitingTotal = false, totalRank = 0;
         const unresolved = rows => rows.forEach(row => out.unresolved.push(row.raw));
         const flush = () => { unresolved(pending); pending = []; };
         const push = (item, source) => {
-            if (!(item.quantity > 0) || !Number.isFinite(item.quantity) || !Number.isFinite(item.amount)) { unresolved(source); return; }
             const kind = itemKind(item.name, item.amount);
+            if (item.quantity === null && kind === 'item' && item.amount > 0) {
+                out.drafts.push({ ...item, sourceLines: source.map(row => row.index) }); return;
+            }
+            if (!validQuantity(item.quantity) || !Number.isFinite(item.amount)) { unresolved(source); return; }
             if (kind === 'item' && item.amount === 0) { unresolved(source); return; }
             if (kind === 'discount') item.amount = -Math.abs(item.amount);
             out.items.push({ ...item, kind, rawLine: source.map(row => row.raw).join('\n'), sourceLines: source.map(row => row.index) });
@@ -197,7 +246,11 @@
             }
             const stripped = taxSuffix(line).text, last = stripped.match(money);
             const prefix = last ? stripped.slice(0, last.index).trim() : '';
-            if (total.test(line) || (last && total.test(prefix))) {
+            const label = footerLabel(last ? prefix : line);
+            if (last && /^(?:商品小計|品項小計|小計|sub\s*total)\s*[:：]?$/i.test(label)) {
+                flush(); waitingTotal = false; out.printedSubtotal = amountOf(last[1]); out.ignored.push(record.raw); return;
+            }
+            if (total.test(label)) {
                 flush(); couponLabel = '';
                 const rank = /^(?:實付|實收)/.test(line) ? 2 : 1;
                 if (last && rank >= totalRank) { out.total = amountOf(last[1]); totalRank = rank; }
@@ -208,15 +261,20 @@
             }
             waitingTotal = false;
             if (coupon.test(line)) { flush(); couponLabel = line; out.ignored.push(record.raw); return; }
-            if (header.test(line) || compactHeader.test(line)) {
-                flush(); context.hasQuantityColumn = quantityColumn.test(line);
-                context.quantityFirst = /^(?:數量(?:\s|$)|(?:QTY|QUANTITY)\b)/i.test(line);
-                context.hasSkuColumn = /商品編號|貨號|\bSKU\b|\bCODE\b/i.test(line);
-                const quantityIndex = line.search(quantityColumn), priceIndex = line.search(/單價|\b(?:UNIT\s+)?PRICE\b/i);
-                context.quantityBeforeUnitPrice = priceIndex < 0 || quantityIndex < 0 || quantityIndex < priceIndex;
+            const heading = footerLabel(line);
+            const compact = heading.replace(/[\s.。|:：]+/g, '');
+            if (header.test(line) || compactHeader.test(compact)) {
+                flush();
+                const quantityIndex = heading.search(quantityColumn), priceIndex = heading.search(unitPriceColumn);
+                const nameIndex = heading.search(/品項名稱|品名|品項|商品名稱|項目|\b(?:ITEM|DESCRIPTION)\b/i);
+                context.hasQuantityColumn ||= quantityIndex >= 0;
+                context.hasUnitPriceColumn ||= priceIndex >= 0;
+                context.hasSkuColumn ||= /商品編號|貨號|\bSKU\b|\bCODE\b/i.test(heading);
+                if (quantityIndex >= 0 && nameIndex >= 0) context.quantityFirst = quantityIndex < nameIndex;
+                if (quantityIndex >= 0 && priceIndex >= 0) context.quantityBeforeUnitPrice = quantityIndex < priceIndex;
                 out.ignored.push(record.raw); return;
             }
-            if (ignore.test(line) || meta.test(line) || identifier.test(line)
+            if (ignore.test(heading) || ignore.test(label) || meta.test(line) || identifier.test(line)
                 || storeHeading.test(line)
                 || /^\d{2,4}[-/]\d{1,2}[-/]\d{1,2}(?:\s|$)/.test(line)
                 || /^(?:0\d[- ]?\d{3,4}[- ]?\d{4}|0\d{2}[- ]?\d{3}[- ]?\d{3})$/.test(line)
@@ -263,7 +321,13 @@
                     // Only join additional name lines when indentation or punctuation
                     // supports it; ambiguous fragments remain available for correction.
                     let start = pending.length - 1;
-                    while (start > 0) {
+                    const translated = pending[start], chinese = pending[start - 1];
+                    const translation = detail.hasUnitPrice && context.hasUnitPriceColumn && chinese && han.test(chinese.text)
+                        && !han.test(translated.text) && /^[A-Za-z][A-Za-z\s'()-]+$/.test(translated.text)
+                        && (!Number.isFinite(chinese.y0) || (translated.y0 - chinese.y0 <= chinese.height * 2.5
+                            && record.y0 - chinese.y0 <= chinese.height * 4.5));
+                    if (translation) start--;
+                    while (!translation && start > 0) {
                         const before = pending[start - 1], after = pending[start];
                         const indented = Number.isFinite(before.x0) && Number.isFinite(after.x0)
                             && after.x0 >= before.x0 && after.x0 - before.x0 <= (after.height || 20)
@@ -272,7 +336,8 @@
                         start--;
                     }
                     unresolved(pending.slice(0, start));
-                    const names = pending.slice(start), name = names.map(row => row.text).join(' ').replace(/([\u3400-\u9fff])\s+(?=[\u3400-\u9fff])/g, '$1');
+                    const names = pending.slice(start);
+                    const name = translation ? chinese.text : joinHan(names.map(row => row.text).join(' '));
                     if (standaloneId.test(stripped)) { unresolved([...names, record]); pending = []; return; }
                     push({ name, quantity: detail.quantity, amount: detail.discount || couponLabel || adjustment.test(name) ? -Math.abs(detail.amount) : detail.amount }, [...names, record]);
                     pending = []; couponLabel = ''; return;
@@ -291,6 +356,15 @@
 
     function parse(text) {
         return parseRecords(String(text == null ? '' : text).split(/\r?\n/).map((raw, index) => ({ raw, text: normalize(raw), index })));
+    }
+
+    function bounds(words) {
+        return {
+            x0: Math.min(...words.map(word => word.bbox.x0)),
+            x1: Math.max(...words.map(word => word.bbox.x1)),
+            y0: Math.min(...words.map(word => word.bbox.y0)),
+            y1: Math.max(...words.map(word => word.bbox.y1))
+        };
     }
 
     function ocrLines(data) {
@@ -337,27 +411,65 @@
                 const gap = index ? word.bbox.x0 - parts[index - 1].bbox.x1 : 0;
                 return (index ? (gap > height * 1.5 ? '   ' : ' ') : '') + word.text.trim();
             }).join('').replace(/([\u3400-\u9fff]) (?=[\u3400-\u9fff])/g, '$1');
-            const box = {
-                x0: parts[0].bbox.x0,
-                x1: Math.max(...parts.map(word => word.bbox.x1)),
-                y0: Math.min(...parts.map(word => word.bbox.y0)),
-                y1: Math.max(...parts.map(word => word.bbox.y1))
-            };
+            const box = bounds(parts);
             const originalBox = originalBoxes.find(candidate =>
                 candidate.x0 <= box.x0 + height && candidate.x1 >= box.x1 - height
                 && Math.abs(candidate.y0 + candidate.y1 - box.y0 - box.y1) <= height
                 && candidate.y1 - candidate.y0 <= (box.y1 - box.y0) * 1.25);
             return [{
                 raw, text: normalize(raw), x0: box.x0, y0: box.y0, height: box.y1 - box.y0,
-                box: originalBox || box, confidence: median(parts.map(word => word.confidence).filter(Number.isFinite))
+                box: originalBox || box, parts, confidence: median(parts.map(word => word.confidence).filter(Number.isFinite))
             }];
         }).map((row, index) => ({ ...row, index }));
     }
 
-    function parseOcr(data) {
+    function nameRegion(name, record) {
+        const key = normalize(name).replace(/\s+/g, '');
+        const parts = record.parts;
+        for (let start = 0; start < parts.length; start++) {
+            let seen = '';
+            for (let end = start; end < parts.length; end++) {
+                seen += normalize(parts[end].text).replace(/\s+/g, '');
+                if (!key.startsWith(seen)) break;
+                if (seen === key) {
+                    const words = parts.slice(start, end + 1);
+                    const scores = words.map(word => word.confidence).filter(Number.isFinite);
+                    const box = { ...bounds(words), clipLeft: parts[start - 1]?.bbox.x1, clipRight: parts[end + 1]?.bbox.x0 };
+                    return { box, confidence: scores.length ? scores.reduce((sum, score) => sum + score, 0) / scores.length : null };
+                }
+            }
+        }
+        return null;
+    }
+
+    function markNamesForRereading(result, lines) {
+        const hasChinese = lines.some(row => han.test(row.text));
+        result.items = result.items.filter(item => {
+            if (!isMerchandise(item) || han.test(item.name)) return true;
+            for (const index of item.sourceLines) {
+                const region = nameRegion(item.name, lines[index]);
+                if (!region) continue;
+                if (!hasChinese && !(region.confidence !== null && region.confidence < 40)) return true;
+                if (hasChinese && region.confidence !== null && region.confidence < 40) {
+                    result.drafts.push({ ...item, name: '', nameBox: region.box }); return false;
+                }
+                item.nameBox = region.box; return true;
+            }
+            return true;
+        });
+    }
+
+    function parseOcr(data, { rereadChinese = false } = {}) {
         if (!data || typeof data !== 'object') return parse(data);
         const lines = ocrLines(data);
-        return lines ? parseRecords(lines) : parse(data.text);
+        if (!lines) return parse(data.text);
+        const parsed = parseRecords(lines);
+        if (!parsed.items.some(isMerchandise) && !parsed.drafts.length) {
+            const byText = parse(data.text);
+            if (byText.items.some(isMerchandise) || byText.drafts.length) return byText;
+        }
+        if (rereadChinese) markNamesForRereading(parsed, lines);
+        return parsed;
     }
 
     const isMerchandise = item => item.kind === 'item' && item.amount > 0;
